@@ -4,7 +4,7 @@
  * Решта коду не знає про URL, заголовки чи формат запитів —
  * вона викликає лише getAll / create / update / remove.
  */
-const API_URL = 'https://github.com/mosquitopla/devteam.git';
+const API_URL = 'https://devteam-gv00.onrender.com';
 
 class Repository {
   constructor(resource) {
