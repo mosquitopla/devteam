@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DevTeam — Панель тімліда</title>
+  <link rel="stylesheet" href="../shared/css/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="logo">🛠 DevTeam <small>Панель тімліда</small></div>
+    <span class="spacer"></span>
+    <span class="chip" id="curVer">…</span>
+    <button class="icon-btn" id="themeBtn" aria-label="Змінити тему">🌙</button>
+  </div>
+</header>
+
+<main>
+  <div id="error"></div>
+  <nav class="tabs" id="tabs"></nav>
+
+  <section id="p-overview" hidden></section>
+  <section id="p-tasks" hidden>
+    <div class="toolbar">
+      <button id="newTaskBtn">➕ Нова задача</button>
+      <input type="search" id="fQ" placeholder="🔎 Пошук за назвою">
+      <select id="fAssignee"></select>
+      <select id="fPrio">
+        <option value="">Усі пріоритети</option>
+        <option value="high">Високий</option><option value="medium">Середній</option><option value="low">Низький</option>
+      </select>
+      <label class="chk"><input type="checkbox" id="fReleased"> Показати випущені</label>
+    </div>
+    <div id="board"></div>
+  </section>
+  <section id="p-release" hidden></section>
+  <section id="p-versions" hidden></section>
+  <section id="p-team" hidden></section>
+</main>
+
+<!-- Деталі задачі -->
+<dialog id="taskDlg"><div id="taskDlgBody"></div>
+  <div class="dlg-actions" id="taskDlgActions"></div>
+</dialog>
+
+<!-- Форма створення/редагування задачі -->
+<dialog id="formDlg" class="dlg-wide">
+  <form id="taskForm" class="dlg-form">
+    <h2 id="formTitle">Нова задача</h2>
+    <label class="l" for="fTitle">Назва</label>
+    <input id="fTitle" required maxlength="80" placeholder="Що потрібно зробити?">
+    <label class="l" for="fDesc">Опис</label>
+    <textarea id="fDesc" placeholder="Деталі, очікуваний результат..."></textarea>
+    <label class="l">Тип</label>
+    <div class="pills" id="fTypePills"></div>
+    <label class="l">Пріоритет</label>
+    <div class="pills" id="fPrioPills"></div>
+    <label class="l" for="fWho">Виконавець</label>
+    <select id="fWho" required></select>
+    <div class="dlg-actions">
+      <button type="button" class="ghost" id="formCancel">Скасувати</button>
+      <button type="submit" id="formSubmit">Створити</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Форма користувача -->
+<dialog id="userDlg">
+  <form id="userForm" class="dlg-form">
+    <h2>Редагувати розробника</h2>
+    <label class="l" for="uLast">Прізвище</label>
+    <input id="uLast" required maxlength="40">
+    <label class="l" for="uFirst">Ім'я</label>
+    <input id="uFirst" required maxlength="40">
+    <label class="l" for="uPos">Посада</label>
+    <input id="uPos" maxlength="40" placeholder="Frontend, Backend, QA...">
+    <div class="dlg-actions">
+      <button type="button" class="ghost" id="userCancel">Скасувати</button>
+      <button type="submit">Зберегти</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Універсальне підтвердження -->
+<dialog id="confirmDlg"><div id="confirmBody"></div>
+  <div class="dlg-actions">
+    <button class="ghost" id="confirmNo">Скасувати</button>
+    <button id="confirmYes">Так</button>
+  </div>
+</dialog>
+
+<script src="../shared/js/repository.js"></script>
+<script src="../shared/js/observer.js"></script>
+<script src="../shared/js/ui.js"></script>
+<script src="../shared/js/store.js"></script>
+<script>
+  const store = new TaskStore();
+  const $ = id => document.getElementById(id);
+  const TABS = { overview: '📊 Огляд', tasks: '🗂 Задачі', release: '🚀 Реліз', versions: '📦 Версії', team: '👥 Команда' };
+
+  /* ---------- локальний стан інтерфейсу (переживає перемальовування) ---------- */
+  let tab = (location.hash || '').slice(1) || Pref.get('dt_admin_tab', 'overview');
+  if (!TABS[tab]) tab = 'overview';
+  const selected = new Set();               // вибрані для релізу задачі
+  let bump = null;                          // вибраний тип версії
+  const filters = { q: '', prio: '', assignee: '', released: false };
+  const teamDraft = { lastName: '', firstName: '', position: '' };   // чернетка форми «Додати розробника»
+  let editTaskId = null, editUserId = null;
+  let dirty = false;                        // дані змінилися, поки тімлід щось друкував
+  let prev = null;                          // знімок статусів — для сповіщень
+
+  /* Лічильник на вкладці «Задачі» = скільки задач змінили статус, а тімлід цього ще НЕ бачив.
+     seen[id] — статус задачі, який тімлід востаннє бачив (зберігається, тож F5 нічого не губить). */
+  let seen = {};
+  try { seen = JSON.parse(Pref.get('dt_admin_seen', '{}')) || {}; } catch { seen = {}; }
+  const highlight = new Set();              // картки, що змінилися з останнього відвідування вкладки
+  const saveSeen = () => Pref.set('dt_admin_seen', JSON.stringify(seen));
+  const changedTaskIds = () => store.state.tasks.filter(t => t.id in seen && seen[t.id] !== t.status).map(t => t.id);
+  function markSeen() { store.state.tasks.forEach(t => { seen[t.id] = t.status; }); saveSeen(); }
+  function syncSeen() {                     // нові задачі додаємо «мовчки», видалені прибираємо
+    if (!store.loaded) return;
+    const ids = new Set(store.state.tasks.map(t => t.id));
+    store.state.tasks.forEach(t => { if (!(t.id in seen)) seen[t.id] = t.status; });
+    Object.keys(seen).forEach(k => { if (!ids.has(+k)) delete seen[k]; });
+    saveSeen();
+  }
+
+  initTheme($('themeBtn'));
+
+  /* ---------- вкладки ---------- */
+  function setTab(t) {
+    const left = tab;
+    tab = t;
+    Pref.set('dt_admin_tab', t);
+    history.replaceState(null, '', '#' + t);   // навіть після F5 повертаємось на ту саму вкладку
+    if (t === 'tasks') {                       // тімлід відкрив «Задачі»: показуємо, що змінилось, і скидаємо лічильник
+      syncSeen();
+      highlight.clear(); changedTaskIds().forEach(id => highlight.add(id));
+      markSeen();
+      renderBoard();
+    } else if (left === 'tasks') { highlight.clear(); renderBoard(); }
+    renderTabs();
+  }
+  function renderTabs() {
+    const ready = store.readyForRelease().length;
+    const badge = { release: ready, tasks: changedTaskIds().length };
+    $('tabs').innerHTML = Object.entries(TABS).map(([k, label]) =>
+      `<button data-tab="${k}" class="${k === tab ? 'active' : ''}">${label}${badge[k] ? `<span class="count">${badge[k]}</span>` : ''}</button>`).join('');
+    Object.keys(TABS).forEach(k => $('p-' + k).hidden = k !== tab);
+  }
+  $('tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) setTab(b.dataset.tab); });
+
+  /* ================= ОГЛЯД ================= */
+  function renderOverview() {
+    const { tasks, users } = store.state;
+    const active = tasks.filter(t => !t.version);
+    const cnt = s => active.filter(t => t.status === s).length;
+    const ready = store.readyForRelease().length;
+    const max = Math.max(1, ...STATUSES.map(cnt));
+    const feed = tasks.flatMap(t => (t.history || []).map(h => ({ ...h, title: t.title })))
+      .sort((a, b) => b.at.localeCompare(a.at)).slice(0, 8);
+
+    $('p-overview').innerHTML = `
+      <div class="stats">
+        <div class="stat accent"><div class="n">${esc(store.currentVersion)}</div><div class="t">Поточна версія</div></div>
+        <div class="stat"><div class="n">${active.length}</div><div class="t">Активних задач</div></div>
+        <div class="stat"><div class="n">${cnt('review')}</div><div class="t">На перевірці</div></div>
+        <div class="stat"><div class="n">${ready}</div><div class="t">Готові до релізу</div></div>
+      </div>
+      <div class="grid-2">
+        <div class="card"><h2>Задачі за статусами</h2>
+          <div class="bars">${STATUSES.map(s => `
+            <div class="bar-row" style="--c:var(--st-${s})"><span>${STATUS_LABELS[s]}</span>
+              <div class="bar"><b style="width:${cnt(s) / max * 100}%"></b></div><b>${cnt(s)}</b></div>`).join('')}</div>
+          ${ready ? `<button class="big" data-go="release">🚀 Підготувати реліз (${ready})</button>` : ''}
+          <button class="big ghost" data-go="tasks" data-new-task="1">➕ Створити задачу</button>
+        </div>
+        <div class="card"><h2>Навантаження команди</h2>
+          ${users.length ? `<div class="load">${users.map(u => {
+            const list = active.filter(t => t.assigneeId === u.id);
+            return `<div class="load-row"><span class="nm">${avatar(u.name, u.id)} ${esc(u.name)}</span>
+              <div class="seg">${STATUSES.map(s => {
+                const n = list.filter(t => t.status === s).length;
+                return n ? `<b style="width:${n / Math.max(1, ...users.map(x => active.filter(t => t.assigneeId === x.id).length)) * 100}%;--c:var(--st-${s})" title="${STATUS_LABELS[s]}: ${n}"></b>` : '';
+              }).join('')}</div><b>${list.length}</b></div>`;
+          }).join('')}</div>
+          <div class="legend">${STATUSES.map(s => `<span style="--c:var(--st-${s})"><i></i>${STATUS_LABELS[s]}</span>`).join('')}</div>`
+          : '<div class="empty">Додайте розробників у розділі «Команда»</div>'}
+        </div>
+      </div>
+      <div class="card" style="margin-top:18px"><h2>Остання активність</h2>
+        ${feed.length ? `<ul class="feed">${feed.map(f =>
+          `<li><span><b>${esc(f.title)}</b><br>${esc(f.text)}</span><span class="meta">${fmtDate(f.at)}</span></li>`).join('')}</ul>`
+          : '<div class="empty">Поки порожньо</div>'}
+      </div>`;
+  }
+
+  /* ================= ЗАДАЧІ (стеження) ================= */
+  function renderBoard() {
+    const { tasks, users } = store.state;
+    const sel = $('fAssignee');
+    sel.innerHTML = '<option value="">Усі виконавці</option>' +
+      users.map(u => `<option value="${u.id}">${esc(u.name)}</option>`).join('');
+    sel.value = filters.assignee;
+    if (sel.value !== filters.assignee) { filters.assignee = ''; sel.value = ''; }
+
+    const q = filters.q.toLowerCase();
+    const list = tasks.filter(t =>
+      (!q || t.title.toLowerCase().includes(q)) &&
+      (!filters.prio || t.priority === filters.prio) &&
+      (!filters.assignee || String(t.assigneeId) === filters.assignee) &&
+      (filters.released || !t.version));
+
+    $('board').innerHTML = `<div class="board">${STATUSES.map(s => {
+      const col = list.filter(t => t.status === s);
+      return `<div class="col" style="--c:var(--st-${s})">
+        <h3>${STATUS_LABELS[s]} <span class="badge">${col.length}</span></h3>
+        ${col.map(t => `
+          <article class="tcard released ${highlight.has(t.id) ? 'fresh' : ''}" data-id="${t.id}" style="cursor:default">
+            <div class="tags">${typeBadge(t.type)} ${prioBadge(t.priority)}${highlight.has(t.id) ? ' <span class="badge fresh">● оновлено</span>' : ''}</div>
+            <h4 data-act="open" data-id="${t.id}">${esc(t.title)}</h4>
+            <div class="who-line">${avatar(store.assigneeName(t), t.assigneeId)} ${esc(store.assigneeName(t))}</div>
+            ${t.version ? `<div class="tcard-foot"><span class="badge ver">📦 ${esc(t.version)}</span></div>` : ''}
+          </article>`).join('') || '<div class="meta" style="text-align:center;padding:12px">—</div>'}
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  /* ---------- діалог деталей задачі ---------- */
+  function openTask(id) {
+    const t = store.state.tasks.find(x => x.id === id);
+    if (!t) return;
+    $('taskDlgBody').innerHTML = `
+      <div class="tags">${typeBadge(t.type)} ${prioBadge(t.priority)}
+        <span class="badge st-${t.status}">${STATUS_LABELS[t.status]}</span>
+        ${t.version ? `<span class="badge ver">📦 ${esc(t.version)}</span>` : ''}</div>
+      <h2 style="margin-top:10px">${esc(t.title)}</h2>
+      <div class="who-line" style="margin:0 0 8px">${avatar(store.assigneeName(t), t.assigneeId)} Виконавець: ${esc(store.assigneeName(t))}</div>
+      ${t.description ? `<p>${esc(t.description)}</p>` : ''}
+      <h3>Історія</h3>${historyHtml(t.history)}`;
+    $('taskDlgActions').innerHTML = (t.version ? '' : `
+      <button class="bad" data-act="deleteTask" data-id="${t.id}">🗑 Видалити</button>
+      <button class="ghost" data-act="editTask" data-id="${t.id}">✏️ Редагувати</button>`) +
+      '<button class="ghost" onclick="this.closest(\'dialog\').close()">Закрити</button>';
+    $('taskDlg').showModal();
+  }
+
+  /* ---------- форма створення/редагування задачі ---------- */
+  const pill = (name, val, label, checked) =>
+    `<label class="pill"><input type="radio" name="${name}" value="${val}" ${checked ? 'checked' : ''}><span>${label}</span></label>`;
+
+  function openTaskForm(id = null) {
+    const users = store.state.users;
+    if (!users.length) { toast('Спочатку додайте розробників у розділі «Команда»', 'bad'); setTab('team'); return; }
+    editTaskId = id;
+    const t = id ? store.state.tasks.find(x => x.id === id) : null;
+    $('formTitle').textContent = t ? 'Редагувати задачу' : 'Нова задача';
+    $('formSubmit').textContent = t ? 'Зберегти' : 'Створити';
+    $('fTitle').value = t?.title || '';
+    $('fDesc').value = t?.description || '';
+    $('fTypePills').innerHTML = TYPE_ORDER.map(k =>
+      pill('ftype', k, `${TYPE_META[k].icon} ${TYPE_META[k].label}`, (t?.type || 'feature') === k)).join('');
+    $('fPrioPills').innerHTML = ['low', 'medium', 'high'].map(k =>
+      pill('fprio', k, PRIORITY_LABELS[k], (t?.priority || 'medium') === k)).join('');
+    $('fWho').innerHTML = '<option value="">— оберіть виконавця —</option>' +
+      users.map(u => `<option value="${u.id}">${esc(u.name)}${u.position ? ' · ' + esc(u.position) : ''}</option>`).join('');
+    $('fWho').value = t?.assigneeId ? String(t.assigneeId) : '';
+    $('taskDlg').close();
+    $('formDlg').showModal();
+    $('fTitle').focus();
+  }
+  $('newTaskBtn').onclick = () => openTaskForm();
+  $('formCancel').onclick = () => $('formDlg').close();
+  $('taskForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const data = {
+      title: $('fTitle').value.trim(), description: $('fDesc').value.trim(),
+      type: f.get('ftype'), priority: f.get('fprio'), assigneeId: +$('fWho').value
+    };
+    try {
+      if (editTaskId) { await store.editTask(editTaskId, data); toast('Задачу оновлено', 'ok'); }
+      else { await store.createTask(data); toast(`Задачу створено й призначено: ${store.userById(data.assigneeId).name} ✅`, 'ok'); }
+      $('formDlg').close();
+    } catch (err) { toast(err.message, 'bad'); }
+  });
+
+  /* ---------- універсальне підтвердження ---------- */
+  let onYes = null;
+  function ask({ title, html, yes = 'Так', danger = false }, fn) {
+    $('confirmBody').innerHTML = `<h2>${title}</h2>${html}`;
+    $('confirmYes').textContent = yes;
+    $('confirmYes').className = danger ? 'bad' : '';
+    onYes = fn;
+    $('confirmDlg').showModal();
+  }
+  $('confirmNo').onclick = () => $('confirmDlg').close();
+  $('confirmYes').onclick = async () => {
+    $('confirmDlg').close();
+    try { await onYes?.(); } catch (e) { toast(e.message, 'bad'); }
+  };
+
+  /* ================= РЕЛІЗ ================= */
+  function recommended(sel) {
+    if (!sel.length) return null;
+    return sel.some(t => (t.type || 'feature') === 'feature') ? 'minor' : 'patch';
+  }
+
+  function renderRelease() {
+    const ready = store.readyForRelease();
+    [...selected].forEach(id => { if (!ready.some(t => t.id === id)) selected.delete(id); });
+    const sel = ready.filter(t => selected.has(t.id));
+    const rec = recommended(sel);
+    const cur = store.currentVersion;
+
+    if (!ready.length) {
+      $('p-release').innerHTML = `<div class="card empty"><span class="em">🛠</span>
+        Поки немає задач зі статусом «Готово», що чекають на реліз.<br>Розробники відмічають їх самі на своїх сторінках.</div>`;
+      return;
+    }
+    $('p-release').innerHTML = `
+      <div class="grid-2 wide-right">
+        <div class="card">
+          <p class="steps-h"><b>1</b> Оберіть задачі для версії</p>
+          <label class="chk" style="margin-bottom:10px"><input type="checkbox" id="selAll" ${sel.length === ready.length ? 'checked' : ''}> Вибрати всі (${ready.length})</label>
+          ${ready.map(t => `
+            <div class="ready ${selected.has(t.id) ? 'sel' : ''}" data-id="${t.id}">
+              <input type="checkbox" data-sel="${t.id}" ${selected.has(t.id) ? 'checked' : ''} aria-label="Вибрати">
+              <span style="flex:1"><b>${esc(t.title)}</b><br>
+                <span class="tags">${typeBadge(t.type)}</span>
+                <span class="meta">${esc(store.assigneeName(t))}</span></span>
+              <button class="mini" data-act="back" title="Повернути розробнику на доопрацювання">↩ Повернути на доопрацювання</button>
+            </div>`).join('')}
+        </div>
+        <div class="card">
+          <p class="steps-h"><b>2</b> Який це буде тип версії?</p>
+          <div class="bumps">${['patch', 'minor', 'major'].map(k => `
+            <label class="bump ${bump === k ? 'on' : ''}">
+              <input type="radio" name="bump" value="${k}" ${bump === k ? 'checked' : ''}>
+              <span class="ic">${BUMP_META[k].icon}</span>
+              <span><b>${BUMP_META[k].label}</b>${rec === k ? '<span class="rec">рекомендовано</span>' : ''}<br>
+                <span class="meta">${BUMP_META[k].hint}</span></span>
+              <span class="arrow">${esc(cur)} → ${esc(store.nextVersion(k))}</span>
+            </label>`).join('')}
+          </div>
+          <div class="preview">
+            ${bump && sel.length
+              ? `<div class="meta">Буде випущено</div><div class="big">${esc(store.nextVersion(bump))}</div>
+                 <div class="meta">Задач: ${sel.length} · ${BUMP_META[bump].label.toLowerCase()} версія</div>`
+              : `<div class="meta">${!sel.length ? 'Оберіть хоча б одну задачу' : 'Оберіть тип версії'}</div>`}
+          </div>
+          <button class="big" id="releaseBtn" ${bump && sel.length ? '' : 'disabled'}>🚀 Випустити версію</button>
+        </div>
+      </div>`;
+  }
+
+  function askRelease() {
+    const sel = store.readyForRelease().filter(t => selected.has(t.id));
+    if (!bump || !sel.length) return;
+    const name = store.nextVersion(bump);
+    ask({
+      title: `Випустити ${esc(name)}?`, yes: '🚀 Випустити',
+      html: `<p class="meta">${esc(store.currentVersion)} → ${esc(name)} · ${BUMP_META[bump].label.toLowerCase()} версія</p>
+        ${changelogHtml(sel.map(t => ({ title: t.title, type: t.type })))}
+        <p class="meta">Це дія незворотна: задачі буде закріплено за цією версією.</p>`
+    }, async () => {
+      const v = await store.release({ bump, taskIds: [...selected] });
+      selected.clear(); bump = null;
+      toast(`🚀 Версію ${v} випущено!`, 'ok');
+      setTab('versions');
+      renderAll(true);
+    });
+  }
+
+  /* ================= ВЕРСІЇ ================= */
+  function renderVersions() {
+    const vs = [...store.state.versions].sort((a, b) => Semver.compare(b.name, a.name));
+    $('p-versions').innerHTML = vs.length ? vs.map(v => `
+      <div class="ver-card">
+        <div class="ver-head"><span class="ver-name">${esc(v.name)}</span>
+          <span class="badge ver">${BUMP_META[v.bump]?.icon || ''} ${BUMP_META[v.bump]?.label || ''}</span>
+          <span class="meta">${fmtDay(v.releasedAt)} · Задач: ${(v.items || []).length}</span></div>
+        ${changelogHtml(v.items)}
+      </div>`).join('')
+      : '<div class="card empty"><span class="em">📦</span>Версій ще немає</div>';
+  }
+
+  /* ================= КОМАНДА ================= */
+  function renderTeam() {
+    const { users, tasks } = store.state;
+    $('p-team').innerHTML = `
+      <div class="grid-2 wide-right">
+        <form class="card" id="addUserForm">
+          <h2>Додати розробника</h2>
+          <label class="l" for="tLast">Прізвище</label>
+          <input id="tLast" data-td="lastName" required maxlength="40" placeholder="Наприклад: Іваненко" value="${esc(teamDraft.lastName)}">
+          <label class="l" for="tFirst">Ім'я</label>
+          <input id="tFirst" data-td="firstName" required maxlength="40" placeholder="Наприклад: Сергій" value="${esc(teamDraft.firstName)}">
+          <label class="l" for="tPos">Посада</label>
+          <input id="tPos" data-td="position" maxlength="40" placeholder="Frontend, Backend, QA..." value="${esc(teamDraft.position)}">
+          <button class="big" type="submit">➕ Додати</button>
+        </form>
+        <div class="card">
+          <h2>Розробники (${users.length})</h2>
+          <div class="people">${users.map(u => {
+            const mine = tasks.filter(t => t.assigneeId === u.id);
+            const act = mine.filter(t => !t.version).length;
+            return `<div class="person" data-uid="${u.id}">
+              ${avatar(u.name, u.id, 'lg')}
+              <div class="info"><b>${esc(u.name)}</b><div class="meta">${esc(u.position) || 'Посаду не вказано'}</div>
+                <div class="meta">Активних: ${act} · Випущених: ${mine.length - act}</div></div>
+              <div class="acts">
+                <button class="ghost" data-act="editUser">✏️ Редагувати</button>
+                <button class="bad" data-act="deleteUser">🗑</button>
+              </div>
+            </div>`;
+          }).join('') || '<div class="empty"><span class="em">👥</span>Розробників ще немає. Додайте першого.</div>'}</div>
+        </div>
+      </div>`;
+  }
+
+  $('userCancel').onclick = () => $('userDlg').close();
+  $('userForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    try {
+      await store.editUser(editUserId, { lastName: $('uLast').value, firstName: $('uFirst').value, position: $('uPos').value });
+      $('userDlg').close();
+      toast('Дані розробника оновлено', 'ok');
+    } catch (err) { toast(err.message, 'bad'); }
+  });
+
+  /* ================= ЗАГАЛЬНЕ ПЕРЕМАЛЬОВУВАННЯ ================= */
+  const PANELS = { overview: renderOverview, tasks: renderBoard, release: renderRelease, versions: renderVersions, team: renderTeam };
+
+  // Не перемальовуємо сторінку, поки тімлід друкує у формі — інакше текст «зникне»
+  const isTyping = () => !!document.activeElement?.matches?.('[data-td]');
+
+  function renderAll(force = false) {
+    if (!force && isTyping()) { dirty = true; return; }
+    dirty = false;
+    syncSeen();
+    if (tab === 'tasks') {                     // тімлід дивиться на дошку просто зараз — зміни одразу «бачені»
+      changedTaskIds().forEach(id => highlight.add(id));
+      markSeen();
+    }
+    $('error').innerHTML = store.state.error ? `<div class="error">${esc(store.state.error)}</div>` : '';
+    $('curVer').textContent = '📦 Поточна версія: ' + store.currentVersion;
+    renderTabs();
+    Object.values(PANELS).forEach(fn => fn());
+  }
+
+  /* Сповіщення: коли розробник змінює статус задачі */
+  function notifyChanges(tasks) {
+    if (prev) {
+      tasks.forEach(t => {
+        const p = prev.get(t.id);
+        if (p && p.status !== t.status && !t.version)
+          toast(`👤 ${store.assigneeName(t)}: «${t.title}» → ${STATUS_LABELS[t.status]}`, t.status === 'done' ? 'ok' : 'info');
+      });
+    }
+    prev = new Map(tasks.map(t => [t.id, { status: t.status }]));
+  }
+
+  // Observer: єдина підписка на сховище
+  store.subscribe((state, event) => {
+    if (event.type === 'error') { toast(event.message, 'bad'); return; }
+    if (state.tasks.length || prev) notifyChanges(state.tasks);
+    renderAll();
+  });
+
+  /* ================= ПОДІЇ ================= */
+  document.addEventListener('click', async e => {
+    const go = e.target.closest('[data-go]');
+    if (go) { setTab(go.dataset.go); if (go.dataset.newTask) openTaskForm(); return; }
+    if (e.target.closest('#releaseBtn')) return askRelease();
+
+    // клік по рядку задачі в релізі = поставити/зняти позначку
+    const row = e.target.closest('.ready');
+    if (row && !e.target.closest('button, input')) {
+      const rid = +row.dataset.id;
+      selected.has(rid) ? selected.delete(rid) : selected.add(rid);
+      return renderRelease();
+    }
+
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const act = el.dataset.act;
+    const id = +(el.dataset.id || el.closest('[data-id]')?.dataset.id || 0);
+
+    if (act === 'open') return openTask(id);
+    if (act === 'editTask') return openTaskForm(id);
+    if (act === 'deleteTask') {
+      const t = store.state.tasks.find(x => x.id === id);
+      $('taskDlg').close();
+      return ask({ title: 'Видалити задачу?', yes: '🗑 Видалити', danger: true,
+        html: `<p>«${esc(t.title)}» буде видалено разом з історією.</p>` },
+        async () => { await store.deleteTask(id); toast('Задачу видалено'); });
+    }
+    if (act === 'back') {
+      const t = store.state.tasks.find(x => x.id === id);
+      if (prev?.has(id)) prev.get(id).status = 'in_progress';   // власну дію не дублюємо сповіщенням
+      seen[id] = 'in_progress'; saveSeen();                     // і не рахуємо її як «непереглянуту» зміну
+      await store.returnToWork(id);
+      toast(`↩ «${t.title}» повернуто розробнику на доопрацювання`);
+    }
+    if (act === 'editUser') {
+      editUserId = +el.closest('[data-uid]').dataset.uid;
+      const u = store.userById(editUserId);
+      $('uLast').value = u.lastName || ''; $('uFirst').value = u.firstName || ''; $('uPos').value = u.position || '';
+      $('userDlg').showModal();
+    }
+    if (act === 'deleteUser') {
+      const uid = +el.closest('[data-uid]').dataset.uid;
+      const u = store.userById(uid);
+      ask({ title: 'Видалити розробника?', yes: '🗑 Видалити', danger: true,
+        html: `<p>Розробника «${esc(u.name)}» буде видалено зі списку команди.</p>` },
+        async () => { await store.deleteUser(uid); toast('Розробника видалено'); });
+    }
+  });
+
+  document.addEventListener('submit', async e => {
+    if (e.target.id !== 'addUserForm') return;
+    e.preventDefault();
+    try {
+      const added = await store.addUser({ ...teamDraft });
+      toast(`Розробника «${added.name}» додано ✅`, 'ok');
+      teamDraft.lastName = ''; teamDraft.firstName = ''; teamDraft.position = '';
+      renderAll(true);
+    } catch (err) { toast(err.message, 'bad'); }
+  });
+
+  document.addEventListener('input', e => {
+    if (e.target.dataset.td) teamDraft[e.target.dataset.td] = e.target.value;
+    if (e.target.id === 'fQ') { filters.q = e.target.value; renderBoard(); }
+  });
+
+  document.addEventListener('change', e => {
+    const t = e.target;
+    if (t.id === 'fPrio') { filters.prio = t.value; renderBoard(); }
+    if (t.id === 'fAssignee') { filters.assignee = t.value; renderBoard(); }
+    if (t.id === 'fReleased') { filters.released = t.checked; renderBoard(); }
+    if (t.dataset.sel) { t.checked ? selected.add(+t.dataset.sel) : selected.delete(+t.dataset.sel); renderRelease(); }
+    if (t.id === 'selAll') {
+      store.readyForRelease().forEach(x => t.checked ? selected.add(x.id) : selected.delete(x.id));
+      renderRelease();
+    }
+    if (t.name === 'bump') { bump = t.value; renderRelease(); }
+  });
+
+  // Після виходу з поля — застосувати відкладені оновлення
+  document.addEventListener('focusout', () => setTimeout(() => { if (dirty && !isTyping()) renderAll(); }, 50));
+
+  renderAll(true);
+  store.startPolling();
+</script>
+</body>
+</html>

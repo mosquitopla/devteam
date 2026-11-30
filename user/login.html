@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DevTeam — Вхід розробника</title>
+  <link rel="stylesheet" href="../shared/css/style.css">
+</head>
+<body>
+<div class="login-wrap">
+  <form class="card login" id="loginForm" autocomplete="off">
+    <div class="logo">🛠 DevTeam</div>
+    <h1>Вхід у кабінет розробника</h1>
+    <p class="meta">Введіть своє прізвище та ім'я, щоб побачити свої задачі.</p>
+
+    <label class="l" for="last">Прізвище</label>
+    <input id="last" required maxlength="40" placeholder="Наприклад: Коваленко" autofocus>
+    <label class="l" for="first">Ім'я</label>
+    <input id="first" required maxlength="40" placeholder="Наприклад: Андрій">
+
+    <div id="err" class="err" role="alert" hidden></div>
+    <button class="big" type="submit" id="go">Увійти</button>
+    <p class="meta hint">Немає доступу? Тімлід додає розробників у розділі «Команда».</p>
+  </form>
+</div>
+
+<script src="../shared/js/repository.js"></script>
+<script src="../shared/js/ui.js"></script>
+<script>
+  const $ = id => document.getElementById(id);
+  document.documentElement.dataset.theme = Pref.get('dt_theme', '') ||
+    (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+
+  // Уже є сесія — одразу в кабінет (там вона перевіряється)
+  if (Session.get()) location.replace('index.html');
+
+  const showError = msg => { $('err').textContent = msg; $('err').hidden = !msg; };
+
+  $('loginForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    showError('');
+    const last = $('last').value, first = $('first').value;
+    $('go').disabled = true;
+    try {
+      const users = await new Repository('users').getAll();
+      const user = users.find(u => normName(u.lastName) === normName(last) && normName(u.firstName) === normName(first));
+      if (!user) {
+        showError(`Розробника «${last.trim()} ${first.trim()}» не знайдено. Перевірте написання або зверніться до тімліда.`);
+        $('go').disabled = false;
+        return;
+      }
+      Session.set(user.id);
+      location.href = 'index.html';
+    } catch {
+      showError('Немає зв’язку із сервером. Запустіть: npm run api');
+      $('go').disabled = false;
+    }
+  });
+</script>
+</body>
+</html>

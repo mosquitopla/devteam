@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DevTeam — Кабінет розробника</title>
+  <link rel="stylesheet" href="../shared/css/style.css">
+  <!-- Доступ лише після входу: без сесії одразу на сторінку авторизації -->
+  <script>try { if (!localStorage.getItem('dt_session')) location.replace('login.html'); } catch (e) { location.replace('login.html'); }</script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="logo">🛠 DevTeam <small>Кабінет розробника</small></div>
+    <span class="spacer"></span>
+    <span class="chip" id="curVer">…</span>
+    <span class="chip" id="meChip"></span>
+    <button class="icon-btn" id="logoutBtn" title="Вийти з кабінету">Вийти</button>
+    <button class="icon-btn" id="themeBtn" aria-label="Змінити тему">🌙</button>
+  </div>
+</header>
+
+<main>
+  <div id="error"></div>
+  <div class="stats" id="stats"></div>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="mine">📋 Мої задачі <span class="count" id="mineCount" hidden></span></button>
+    <button data-tab="team">👥 Задачі команди</button>
+    <button data-tab="news">🎉 Що нового</button>
+  </nav>
+
+  <section id="p-mine" hidden></section>
+  <section id="p-team" hidden>
+    <div class="toolbar">
+      <select id="fWho" aria-label="Фільтр за розробником"></select>
+      <input type="search" id="fQ" placeholder="🔎 Пошук за назвою">
+      <span class="meta">Задачі колег доступні лише для перегляду. Змінювати статуси можна на вкладці «Мої задачі».</span>
+    </div>
+    <div id="teamBoard"></div>
+  </section>
+  <section id="p-news" hidden></section>
+</main>
+
+<dialog id="taskDlg"><div id="taskDlgBody"></div>
+  <div class="dlg-actions"><button class="ghost" onclick="this.closest('dialog').close()">Закрити</button></div>
+</dialog>
+
+<script src="../shared/js/repository.js"></script>
+<script src="../shared/js/observer.js"></script>
+<script src="../shared/js/ui.js"></script>
+<script src="../shared/js/store.js"></script>
+<script>
+  const store = new TaskStore();
+  const $ = id => document.getElementById(id);
+  const TABS = ['mine', 'team', 'news'];
+
+  const meId = Session.get();                       // хто увійшов (з сторінки авторизації)
+  let tab = Pref.get('dt_user_tab', 'mine');
+  if (!TABS.includes(tab)) tab = 'mine';
+  const filter = { who: '', q: '' };
+  let dragging = false;
+  let dirty = false;
+  let prev = null;                                  // знімок моїх задач — для сповіщень
+
+  initTheme($('themeBtn'));
+
+  const me = () => store.userById(meId);
+  const myTasks = () => store.state.tasks.filter(t => t.assigneeId === meId);
+
+  function logout() { Session.clear(); location.replace('login.html'); }
+  $('logoutBtn').onclick = logout;
+
+  /* ---------- вкладки ---------- */
+  function setTab(t) { tab = t; Pref.set('dt_user_tab', t); renderTabs(); }
+  function renderTabs() {
+    document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    TABS.forEach(n => $('p-' + n).hidden = n !== tab);
+  }
+  $('tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) setTab(b.dataset.tab); });
+
+  /* ---------- відображення ---------- */
+  function renderStats() {
+    const mine = myTasks().filter(t => !t.version);
+    const cnt = s => mine.filter(t => t.status === s).length;
+    $('stats').innerHTML = `
+      <div class="stat accent"><div class="n">${mine.length}</div><div class="t">Активних задач</div></div>
+      <div class="stat"><div class="n">${cnt('in_progress')}</div><div class="t">В роботі</div></div>
+      <div class="stat"><div class="n">${cnt('review')}</div><div class="t">На перевірці</div></div>
+      <div class="stat"><div class="n">${cnt('done')}</div><div class="t">Готово, чекає релізу</div></div>
+      <div class="stat"><div class="n">${myTasks().filter(t => t.version).length}</div><div class="t">Випущено 🎉</div></div>`;
+  }
+
+  /* Мої задачі: можна змінювати статус */
+  function renderMine() {
+    const active = myTasks().filter(t => !t.version);
+    const released = myTasks().filter(t => t.version);
+    const todo = active.filter(t => t.status === 'todo').length;
+    $('mineCount').hidden = !todo;
+    $('mineCount').textContent = todo;
+
+    const board = `<div class="board">${STATUSES.map((s, si) => {
+      const col = active.filter(t => t.status === s);
+      return `<div class="col" data-status="${s}" style="--c:var(--st-${s})">
+        <h3>${STATUS_LABELS[s]} <span class="badge">${col.length}</span></h3>
+        ${col.map(t => `
+          <article class="tcard" draggable="true" data-id="${t.id}">
+            <div class="tags">${typeBadge(t.type)} ${prioBadge(t.priority)}</div>
+            <h4 data-act="open" data-id="${t.id}">${esc(t.title)}</h4>
+            ${t.description ? `<div class="meta">${esc(t.description)}</div>` : ''}
+            <div class="tcard-foot">
+              <button class="mini" data-act="move" data-dir="-1" ${si === 0 ? 'disabled' : ''} title="Назад">◀</button>
+              <span class="meta">перетягніть</span>
+              <button class="mini" data-act="move" data-dir="1" ${si === STATUSES.length - 1 ? 'disabled' : ''} title="Далі">▶</button>
+            </div>
+          </article>`).join('') || '<div class="meta" style="text-align:center;padding:12px">—</div>'}
+      </div>`;
+    }).join('')}</div>`;
+
+    const rel = released.length ? `
+      <h2 style="margin-top:26px">Випущені мої задачі</h2>
+      <div class="card">${released.map(t => `
+        <div class="row" style="justify-content:space-between;margin:0 0 8px">
+          <span data-act="open" data-id="${t.id}" style="cursor:pointer;flex:1 1 200px"><b>${esc(t.title)}</b> ${typeBadge(t.type)}</span>
+          <span class="badge ver">📦 ${esc(t.version)}</span>
+        </div>`).join('')}</div>` : '';
+
+    $('p-mine').innerHTML = (active.length ? '' : '<div class="card empty" style="margin-bottom:16px"><span class="em">🎉</span>Активних задач немає. Відпочивайте!</div>') + board + rel;
+  }
+
+  /* Задачі команди: лише перегляд */
+  function renderTeam() {
+    const { users, tasks } = store.state;
+    const sel = $('fWho');
+    sel.innerHTML = '<option value="">Усі розробники</option>' +
+      users.map(u => `<option value="${u.id}">${esc(u.name)}${u.id === meId ? ' (я)' : ''}</option>`).join('');
+    sel.value = filter.who;
+    if (sel.value !== filter.who) { filter.who = ''; sel.value = ''; }
+
+    const q = filter.q.toLowerCase();
+    const list = tasks.filter(t => !t.version &&
+      (!filter.who || String(t.assigneeId) === filter.who) &&
+      (!q || t.title.toLowerCase().includes(q)));
+
+    $('teamBoard').innerHTML = `<div class="board">${STATUSES.map(s => {
+      const col = list.filter(t => t.status === s);
+      return `<div class="col" style="--c:var(--st-${s})">
+        <h3>${STATUS_LABELS[s]} <span class="badge">${col.length}</span></h3>
+        ${col.map(t => `
+          <article class="tcard readonly" data-id="${t.id}">
+            <div class="tags">${typeBadge(t.type)} ${prioBadge(t.priority)}${t.assigneeId === meId ? ' <span class="badge mine">Моя</span>' : ''}</div>
+            <h4 data-act="open" data-id="${t.id}">${esc(t.title)}</h4>
+            <div class="who-line">${avatar(store.assigneeName(t), t.assigneeId)} ${esc(store.assigneeName(t))}</div>
+          </article>`).join('') || '<div class="meta" style="text-align:center;padding:12px">—</div>'}
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderNews() {
+    const vs = [...store.state.versions].sort((a, b) => Semver.compare(b.name, a.name));
+    $('p-news').innerHTML = vs.length ? vs.map(v => `
+      <div class="ver-card">
+        <div class="ver-head"><span class="ver-name">${esc(v.name)}</span>
+          <span class="badge ver">${BUMP_META[v.bump]?.icon || ''} ${BUMP_META[v.bump]?.label || ''}</span>
+          <span class="meta">${fmtDay(v.releasedAt)}</span></div>
+        ${changelogHtml(v.items)}
+      </div>`).join('')
+      : '<div class="card empty"><span class="em">📦</span>Релізів ще не було</div>';
+  }
+
+  function openTask(id) {
+    const t = store.state.tasks.find(x => x.id === id);
+    if (!t) return;
+    $('taskDlgBody').innerHTML = `
+      <div class="tags">${typeBadge(t.type)} ${prioBadge(t.priority)}
+        <span class="badge st-${t.status}">${STATUS_LABELS[t.status]}</span>
+        ${t.version ? `<span class="badge ver">📦 ${esc(t.version)}</span>` : ''}</div>
+      <h2 style="margin-top:10px">${esc(t.title)}</h2>
+      <div class="who-line" style="margin:0 0 8px">${avatar(store.assigneeName(t), t.assigneeId)} Виконавець: ${esc(store.assigneeName(t))}</div>
+      ${t.description ? `<p>${esc(t.description)}</p>` : ''}
+      <h3>Історія</h3>${historyHtml(t.history)}`;
+    $('taskDlg').showModal();
+  }
+
+  /* Сповіщення: порівнюємо попередній знімок моїх задач із новим */
+  function notifyChanges() {
+    const mine = myTasks();
+    if (prev) {
+      mine.forEach(t => {
+        const p = prev.get(t.id);
+        if (!p) toast(`📌 Вам призначено нову задачу: «${t.title}»`, 'ok');
+        else if (!p.version && t.version) toast(`🚀 «${t.title}» випущено у ${t.version}`, 'ok');
+        else if (p.status !== t.status && p.byMe !== t.status) toast(`«${t.title}»: ${STATUS_LABELS[t.status]}`);
+      });
+    }
+    prev = new Map(mine.map(t => [t.id, { status: t.status, version: t.version }]));
+  }
+
+  function renderAll(force = false) {
+    if (!force && dragging) { dirty = true; return; }
+    dirty = false;
+    $('error').innerHTML = store.state.error ? `<div class="error">${esc(store.state.error)}</div>` : '';
+    $('curVer').textContent = '📦 Поточна версія: ' + store.currentVersion;
+    const m = me();
+    $('meChip').innerHTML = m ? `${avatar(m.name, m.id)} ${esc(m.name)}${m.position ? ' · ' + esc(m.position) : ''}` : '';
+    renderStats(); renderMine(); renderTeam(); renderNews(); renderTabs();
+  }
+
+  // Observer: сторінка підписана на сховище й перемальовується лише при реальних змінах
+  store.subscribe((state, event) => {
+    if (event.type === 'error') { toast(event.message, 'bad'); return; }
+    // Користувача видалили (або сесія застаріла) — повертаємо на сторінку входу
+    if (store.loaded && !state.error && !me()) return logout();
+    if (me()) {
+      if (prev) notifyChanges();
+      else prev = new Map(myTasks().map(t => [t.id, { status: t.status, version: t.version }]));
+    }
+    renderAll();
+  });
+
+  /* ---------- зміна статусу: ЛИШЕ своїх задач ---------- */
+  function changeStatus(id, status) {
+    const t = store.state.tasks.find(x => x.id === id);
+    if (!t || t.version || t.status === status) return;
+    if (t.assigneeId !== meId) return toast('Змінювати статус можна лише у своїх задачах', 'bad');
+    if (prev && prev.has(id)) prev.get(id).byMe = status;   // власну дію не показуємо як сповіщення
+    store.setStatus(id, status, me());
+    if (status === 'done') toast('Готово! Тімлід побачить задачу й випустить її в релізі 🚀', 'ok');
+  }
+
+  document.addEventListener('click', e => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    if (el.dataset.act === 'open') return openTask(+el.dataset.id);
+    if (el.dataset.act === 'move') {
+      const id = +el.closest('[data-id]').dataset.id;
+      const t = store.state.tasks.find(x => x.id === id);
+      const next = STATUSES[STATUSES.indexOf(t.status) + (+el.dataset.dir)];
+      if (next) changeStatus(id, next);
+    }
+  });
+
+  /* ---------- фільтри «Задачі команди» ---------- */
+  $('fWho').addEventListener('change', e => { filter.who = e.target.value; renderTeam(); });
+  $('fQ').addEventListener('input', e => { filter.q = e.target.value; renderTeam(); });
+
+  /* ---------- перетягування карток (лише на вкладці «Мої задачі») ---------- */
+  document.addEventListener('dragstart', e => {
+    const c = e.target.closest?.('#p-mine .tcard');
+    if (!c) return;
+    dragging = true;
+    c.classList.add('dragging');
+    e.dataTransfer.setData('text/plain', c.dataset.id);
+    e.dataTransfer.effectAllowed = 'move';
+  });
+  document.addEventListener('dragend', () => {
+    dragging = false;
+    document.querySelectorAll('.dragging, .over').forEach(x => x.classList.remove('dragging', 'over'));
+    if (dirty) renderAll();
+  });
+  document.addEventListener('dragover', e => {
+    const col = e.target.closest?.('#p-mine .col');
+    if (!col) return;
+    e.preventDefault();
+    document.querySelectorAll('.col.over').forEach(x => x !== col && x.classList.remove('over'));
+    col.classList.add('over');
+  });
+  document.addEventListener('drop', e => {
+    const col = e.target.closest?.('#p-mine .col');
+    if (!col) return;
+    e.preventDefault();
+    dragging = false;
+    changeStatus(+e.dataTransfer.getData('text/plain'), col.dataset.status);
+  });
+
+  renderAll(true);
+  store.startPolling();
+</script>
+</body>
+</html>

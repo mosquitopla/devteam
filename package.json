@@ -1,0 +1,17 @@
+{
+  "name": "dev-team-tracker",
+  "version": "2.0.0",
+  "description": "Команда розробки: планування задач, керування статусами, облік версій",
+  "scripts": {
+    "start": "node server.js",
+    "api": "json-server --watch data/db.json --port 3000",
+    "user": "live-server user --port=5501 --mount=/shared:./shared",
+    "admin": "live-server admin --port=5502 --mount=/shared:./shared",
+    "all": "concurrently -k -n api,user,admin \"npm:api\" \"npm:user\" \"npm:admin\""
+  },
+  "devDependencies": {
+    "concurrently": "8.2.2",
+    "json-server": "0.17.4",
+    "live-server": "1.2.2"
+  }
+}
