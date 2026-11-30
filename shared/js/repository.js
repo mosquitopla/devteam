@@ -4,7 +4,7 @@
  * Решта коду не знає про URL, заголовки чи формат запитів —
  * вона викликає лише getAll / create / update / remove.
  */
-const API_URL = 'http://localhost:3000';
+const API_URL = 'https://github.com/mosquitopla/devteam.git';
 
 class Repository {
   constructor(resource) {
